@@ -19,6 +19,8 @@
 
 #if XE_PLATFORM_LINUX
 #include <dlfcn.h>
+#elif XE_PLATFORM_WIN32
+#include "xenia/base/platform_win.h"
 #endif
 
 #include "third_party/onnxruntime/onnxruntime_c_api.h"
@@ -85,6 +87,40 @@ const OrtApi* LoadRuntime(const std::filesystem::path& library_path,
   }
   auto get_api_base = reinterpret_cast<const OrtApiBase*(ORT_API_CALL*)()>(
       dlsym(library, "OrtGetApiBase"));
+#elif XE_PLATFORM_WIN32
+  // Full paths only: Windows ships its own, often older, onnxruntime.dll in
+  // System32, which a bare name could pick up.
+  std::vector<std::filesystem::path> candidates;
+  if (!library_path.empty()) {
+    candidates.push_back(library_path);
+  }
+  candidates.push_back(model_dir / "onnxruntime.dll");
+  HMODULE library = nullptr;
+  for (const std::filesystem::path& candidate : candidates) {
+    std::error_code error;
+    const std::filesystem::path full =
+        std::filesystem::absolute(candidate, error);
+    if (error) {
+      continue;
+    }
+    library =
+        LoadLibraryExW(full.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (library) {
+      XELOGI("Kinect: loaded ONNX Runtime from {}",
+             xe::strip_pii(xe::path_to_utf8(full)));
+      break;
+    }
+  }
+  if (!library) {
+    XELOGW(
+        "Kinect: onnxruntime.dll couldn't be loaded, so a webcam can't stand "
+        "in for a Kinect");
+    return nullptr;
+  }
+  auto get_api_base = reinterpret_cast<const OrtApiBase*(ORT_API_CALL*)()>(
+      GetProcAddress(library, "OrtGetApiBase"));
+#endif
+#if XE_PLATFORM_LINUX || XE_PLATFORM_WIN32
   const OrtApiBase* base = get_api_base ? get_api_base() : nullptr;
   const OrtApi* api = base ? base->GetApi(kOrtApiVersion) : nullptr;
   if (!api) {
