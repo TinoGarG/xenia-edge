@@ -11,11 +11,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <climits>
 #include <cstring>
 #include <thread>
 #include <vector>
+
+#include <SDL3/SDL.h>
 
 #include "xenia/apu/audio_system.h"
 #include "xenia/base/cvar.h"
@@ -23,6 +26,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/string.h"
+#include "xenia/helper/sdl/sdl_helper.h"
 #include "xenia/kernel/nui/kinect_libusb.h"
 #include "xenia/vfs/device.h"
 #include "xenia/vfs/devices/xcontent_container_device.h"
@@ -164,6 +168,116 @@ std::vector<uint8_t> FindAudioFirmware(
   return {};
 }
 
+// SDL3 fallback AudioCapture so Windows (XAudio2) and any backend can record
+// from a webcam or host microphone at 16 kHz mono S16.
+class SdlFallbackAudioCapture : public apu::AudioCapture {
+ public:
+  static std::unique_ptr<SdlFallbackAudioCapture> Open(
+      const std::string& filter, uint32_t frequency) {
+    if (!xe::helper::sdl::SDLHelper::Prepare()) {
+      return nullptr;
+    }
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+      XELOGW("Kinect: SDL_InitSubSystem(SDL_INIT_AUDIO) failed: {}",
+             SDL_GetError());
+      return nullptr;
+    }
+
+    SDL_AudioDeviceID target_id = SDL_AUDIO_DEVICE_DEFAULT_RECORDING;
+    std::string chosen_name = "default recording device";
+
+    int count = 0;
+    SDL_AudioDeviceID* devices = SDL_GetAudioRecordingDevices(&count);
+    if (devices) {
+      std::string filter_lower = filter;
+      std::transform(filter_lower.begin(), filter_lower.end(),
+                     filter_lower.begin(),
+                     [](unsigned char c) { return std::tolower(c); });
+
+      for (int i = 0; i < count; ++i) {
+        const char* raw_name = SDL_GetAudioDeviceName(devices[i]);
+        std::string dev_name = raw_name ? raw_name : "Unknown device";
+        XELOGI("Kinect: available host microphone [{}]: \"{}\"", i, dev_name);
+
+        if (filter_lower.empty()) {
+          if (i == 0) {
+            target_id = devices[i];
+            chosen_name = dev_name;
+          }
+        } else {
+          std::string dev_lower = dev_name;
+          std::transform(dev_lower.begin(), dev_lower.end(), dev_lower.begin(),
+                         [](unsigned char c) { return std::tolower(c); });
+          if (dev_lower.find(filter_lower) != std::string::npos) {
+            target_id = devices[i];
+            chosen_name = dev_name;
+            break;
+          }
+        }
+      }
+      SDL_free(devices);
+    }
+
+    SDL_AudioSpec spec = {};
+    spec.format = SDL_AUDIO_S16;
+    spec.channels = 1;
+    spec.freq = static_cast<int>(frequency);
+
+    SDL_AudioStream* stream =
+        SDL_OpenAudioDeviceStream(target_id, &spec, nullptr, nullptr);
+    if (!stream) {
+      XELOGW("Kinect: SDL_OpenAudioDeviceStream failed for \"{}\": {}",
+             chosen_name, SDL_GetError());
+      SDL_QuitSubSystem(SDL_INIT_AUDIO);
+      return nullptr;
+    }
+
+    SDL_ResumeAudioStreamDevice(stream);
+    return std::unique_ptr<SdlFallbackAudioCapture>(
+        new SdlFallbackAudioCapture(stream, std::move(chosen_name)));
+  }
+
+  ~SdlFallbackAudioCapture() override {
+    if (stream_) {
+      SDL_DestroyAudioStream(stream_);
+      stream_ = nullptr;
+    }
+    if (sdl_audio_initialized_) {
+      SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    }
+  }
+
+  std::string device_name() const override { return device_name_; }
+
+  size_t Read(int16_t* samples, size_t count) override {
+    if (!stream_ || count == 0) {
+      return 0;
+    }
+    const int avail_bytes = SDL_GetAudioStreamAvailable(stream_);
+    if (avail_bytes <= 0) {
+      return 0;
+    }
+    const size_t wanted_bytes = count * sizeof(int16_t);
+    const int to_read = static_cast<int>(
+        std::min<size_t>(wanted_bytes, static_cast<size_t>(avail_bytes)));
+    const int got = SDL_GetAudioStreamData(stream_, samples, to_read);
+    if (got <= 0) {
+      return 0;
+    }
+    return static_cast<size_t>(got) / sizeof(int16_t);
+  }
+
+ private:
+  SdlFallbackAudioCapture(SDL_AudioStream* stream, std::string device_name)
+      : stream_(stream),
+        device_name_(std::move(device_name)),
+        sdl_audio_initialized_(true) {}
+
+  SDL_AudioStream* stream_ = nullptr;
+  std::string device_name_;
+  bool sdl_audio_initialized_ = false;
+};
+
 // A host recording device standing in for the array: its one channel is the
 // processed mix and every microphone.
 class HostMicrophones : public KinectMicrophones {
@@ -208,11 +322,15 @@ class HostMicrophones : public KinectMicrophones {
 
 std::unique_ptr<KinectMicrophones> OpenHostMicrophones(
     apu::AudioSystem* audio_system) {
-  if (!audio_system) {
-    return nullptr;
+  std::unique_ptr<apu::AudioCapture> capture;
+  if (audio_system) {
+    capture = audio_system->OpenCapture(cvars::kinect_host_microphone,
+                                        KinectMicrophones::kSampleRate);
   }
-  auto capture = audio_system->OpenCapture(cvars::kinect_host_microphone,
-                                           KinectMicrophones::kSampleRate);
+  if (!capture) {
+    capture = SdlFallbackAudioCapture::Open(cvars::kinect_host_microphone,
+                                            KinectMicrophones::kSampleRate);
+  }
   if (!capture) {
     return nullptr;
   }
@@ -223,11 +341,6 @@ std::unique_ptr<KinectMicrophones> OpenHostMicrophones(
 
 constexpr uint16_t kVendorMicrosoft = 0x045E;
 constexpr uint16_t kProductKinectAudio = 0x02AD;
-// The audio device's boot loader, which is all it runs after power-up, takes
-// commands on 0x01 (a header, then the data in 512-byte packets) and answers
-// each on 0x81. The firmware written in pages and started, the device leaves
-// the bus and comes back with its audio interfaces. From libfreenect and
-// kixenia's notes.
 constexpr unsigned char kCommandEndpoint = 0x01;
 constexpr unsigned char kReplyEndpoint = 0x81;
 constexpr uint32_t kCommandMagic = 0x06022009;
@@ -239,12 +352,6 @@ constexpr uint32_t kBulkPacketBytes = 512;
 constexpr unsigned int kBulkTimeoutMs = 1000;
 constexpr auto kReenumerateTimeout = std::chrono::seconds(10);
 constexpr auto kReenumeratePollInterval = std::chrono::milliseconds(250);
-// The firmware streams each 16 ms window as 524-byte isochronous packets on
-// 0x82: a 12-byte header (magic, channel, window number), then 512 bytes.
-// Channel 1 is the processed mix (256 16-bit samples), and channels 2 to 9
-// the halves of the four microphones (128 32-bit samples each), all
-// little-endian. It expects a stream to its speaker endpoint 0x02 alongside,
-// the reference for its echo cancellation.
 constexpr unsigned char kMicrophoneEndpoint = 0x82;
 constexpr unsigned char kSpeakerEndpoint = 0x02;
 constexpr int kMicrophonePacketBytes = 524;
@@ -253,7 +360,6 @@ constexpr uint32_t kMicrophonePacketMagic = 0x80000080;
 constexpr int kSpeakerPacketBytes = 76;
 constexpr int kTransferCount = 8;
 constexpr int kPacketsPerTransfer = 16;
-// Channels 2 to 9 as bits 1 to 8.
 constexpr uint32_t kRawChannels = 0x1FE;
 
 class KinectMicrophonesLinux : public KinectMicrophones {
@@ -286,8 +392,6 @@ class KinectMicrophonesLinux : public KinectMicrophones {
       return false;
     }
     if (InterfaceCount() < 2) {
-      // Still the boot loader: the firmware is lost whenever the sensor loses
-      // power.
       std::vector<uint8_t> firmware = FindAudioFirmware(content_root);
       if (firmware.empty()) {
         XELOGW(
@@ -350,7 +454,6 @@ class KinectMicrophonesLinux : public KinectMicrophones {
     return true;
   }
 
-  // A boot loader command and its reply, all little-endian.
   bool BootCommand(uint32_t command, uint32_t address, const uint8_t* data,
                    uint32_t bytes) {
     uint8_t header[24] = {};
@@ -382,8 +485,6 @@ class KinectMicrophonesLinux : public KinectMicrophones {
     return true;
   }
 
-  // The firmware's header: magic, version, the address it's loaded at, its
-  // size and its entry point. It's written from its start, header included.
   bool UploadFirmware(const std::vector<uint8_t>& firmware) {
     const uint32_t base = LoadLe32(firmware.data() + 12);
     const uint32_t size = LoadLe32(firmware.data() + 16);
@@ -408,7 +509,6 @@ class KinectMicrophonesLinux : public KinectMicrophones {
     return ok;
   }
 
-  // Waits for the device to come back running the firmware.
   bool Reopen() {
     usb_.libusb_close(handle_);
     handle_ = nullptr;
@@ -433,8 +533,6 @@ class KinectMicrophonesLinux : public KinectMicrophones {
 
   bool Start() {
     running_ = true;
-    // All submitted before the event thread, which owns the speaker packets'
-    // numbering from then on.
     bool ok = true;
     for (int i = 0; ok && i < kTransferCount; ++i) {
       ok = Submit(kMicrophoneEndpoint, kMicrophonePacketBytes) &&
@@ -459,7 +557,6 @@ class KinectMicrophonesLinux : public KinectMicrophones {
     if (!running_.exchange(false)) {
       return;
     }
-    // The completions see running_ off and don't resubmit.
     for (libusb_transfer* transfer : transfers_) {
       usb_.libusb_cancel_transfer(transfer);
     }
@@ -521,8 +618,6 @@ class KinectMicrophonesLinux : public KinectMicrophones {
     }
   }
 
-  // Silence, with the window and sequence numbers libfreenect found the
-  // firmware needs.
   void FillSpeakerPackets(libusb_transfer* transfer) {
     uint8_t* packet = transfer->buffer;
     for (int i = 0; i < transfer->num_iso_packets; ++i) {
@@ -571,7 +666,6 @@ class KinectMicrophonesLinux : public KinectMicrophones {
       assembling_window_ = window;
       assembling_channels_ = 0;
     }
-    // The processed mix (channel 1) is left out, see FinishWindow.
     if (channel == 1) {
       return;
     }
@@ -592,9 +686,6 @@ class KinectMicrophonesLinux : public KinectMicrophones {
     if ((assembling_channels_ & kRawChannels) != kRawChannels) {
       return;
     }
-    // Without the array calibration a console makes in its Kinect audio
-    // tuning, the firmware stops sending its processed mix a few windows
-    // after starting, so the microphones' average stands in for all of it.
     for (uint32_t i = 0; i < MicrophoneWindow::kSamples; ++i) {
       int64_t sum = 0;
       for (uint32_t m = 0; m < MicrophoneWindow::kMicrophones; ++m) {
@@ -618,7 +709,6 @@ class KinectMicrophonesLinux : public KinectMicrophones {
   std::vector<libusb_transfer*> transfers_;
   std::vector<std::vector<uint8_t>> buffers_;
 
-  // On the event thread only.
   uint16_t speaker_window_ = 0;
   uint8_t speaker_sequence_ = 0;
   uint32_t speaker_counter_ = 0;
